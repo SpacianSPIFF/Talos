@@ -1,9 +1,11 @@
-// Example file - Public Domain
-// Need help? https://tinyurl.com/bluepad32-help
+// Talos platform glue: Bluepad32 callbacks -> controller.c
+// Based on the Bluepad32 example (Public Domain)
 
-#include <string.h>
+#include "controller.h"
 
 #include <uni.h>
+
+static uni_hid_device_t* g_active = NULL;   // the one controller we obey
 
 // Custom "instance"
 typedef struct my_platform_instance_s {
@@ -22,52 +24,25 @@ static void my_platform_init(int argc, const char** argv) {
     ARG_UNUSED(argv);
 
     logi("custom: init()\n");
-
-#if 0
-    uni_gamepad_mappings_t mappings = GAMEPAD_DEFAULT_MAPPINGS;
-
-    // Inverted axis with inverted Y in RY.
-    mappings.axis_x = UNI_GAMEPAD_MAPPINGS_AXIS_RX;
-    mappings.axis_y = UNI_GAMEPAD_MAPPINGS_AXIS_RY;
-    mappings.axis_ry_inverted = true;
-    mappings.axis_rx = UNI_GAMEPAD_MAPPINGS_AXIS_X;
-    mappings.axis_ry = UNI_GAMEPAD_MAPPINGS_AXIS_Y;
-
-    // Invert A & B
-    mappings.button_a = UNI_GAMEPAD_MAPPINGS_BUTTON_B;
-    mappings.button_b = UNI_GAMEPAD_MAPPINGS_BUTTON_A;
-
-    uni_gamepad_set_mappings(&mappings);
-#endif
-    //    uni_bt_service_set_enabled(true);
 }
 
 static void my_platform_on_init_complete(void) {
     logi("custom: on_init_complete()\n");
 
     // Safe to call "unsafe" functions since they are called from BT thread
-
-    // Start scanning
     uni_bt_start_scanning_and_autoconnect_unsafe();
     uni_bt_allow_incoming_connections(true);
 
-    // Based on runtime condition, you can delete or list the stored BT keys.
-    if (1)
-        uni_bt_del_keys_unsafe();
-    else
-        uni_bt_list_keys_unsafe();
+    // Keep stored pairing keys so the DS4 reconnects after a reset.
+    // If you hit a stale-bond pairing problem, temporarily call
+    // uni_bt_del_keys_unsafe() here once, flash, re-pair, then remove it.
+    uni_bt_list_keys_unsafe();
+
+    // Start the drive/failsafe task
+    controller_start();
 }
 
 static uni_error_t my_platform_on_device_discovered(bd_addr_t addr, const char* name, uint16_t cod, uint8_t rssi) {
-    // You can filter discovered devices here.
-    // Just return any value different from UNI_ERROR_SUCCESS;
-    // @param addr: the Bluetooth address
-    // @param name: could be NULL, could be zero-length, or might contain the name.
-    // @param cod: Class of Device. See "uni_bt_defines.h" for possible values.
-    // @param rssi: Received Signal Strength Indicator (RSSI) measured in dBms. The higher (255) the better.
-
-    // Bluepad32 already filters discovered devices by the allowed HID device types
-    // (`uni_hid_device_set_allowed_types()`) before it calls this callback.
     ARG_UNUSED(addr);
     ARG_UNUSED(name);
     ARG_UNUSED(cod);
@@ -82,71 +57,27 @@ static void my_platform_on_device_connected(uni_hid_device_t* d) {
 
 static void my_platform_on_device_disconnected(uni_hid_device_t* d) {
     logi("custom: device disconnected: %p\n", d);
+    if (d == g_active) g_active = NULL;
 }
 
 static uni_error_t my_platform_on_device_ready(uni_hid_device_t* d) {
-    logi("custom: device ready: %p\n", d);
+    if (g_active != NULL && g_active != d) {
+        logi("custom: rejecting extra controller %p\n", d);
+        return UNI_ERROR_IGNORE_DEVICE;
+    }
+    g_active = d;
+
     my_platform_instance_t* ins = get_my_platform_instance(d);
     ins->gamepad_seat = GAMEPAD_SEAT_A;
-
     trigger_event_on_gamepad(d);
     return UNI_ERROR_SUCCESS;
 }
 
 static void my_platform_on_controller_data(uni_hid_device_t* d, uni_controller_t* ctl) {
-    static uint8_t leds = 0;
-    static uint8_t enabled = true;
-    static uni_controller_t prev = {0};
-    uni_gamepad_t* gp;
-
-    // Optimization to avoid processing the previous data so that the console
-    // does not get spammed with a lot of logs, but remove it from your project.
-    if (memcmp(&prev, ctl, sizeof(*ctl)) == 0) {
+    if (d != g_active)
         return;
-    }
-    prev = *ctl;
-    // Print device Id before dumping gamepad.
-    // This could be very CPU intensive and might crash the ESP32.
-    // Remove these 2 lines in production code.
-    //    logi("(%p), id=%d, \n", d, uni_hid_device_get_idx_for_instance(d));
-    //    uni_controller_dump(ctl);
-
-    switch (ctl->klass) {
-        case UNI_CONTROLLER_CLASS_GAMEPAD:
-            gp = &ctl->gamepad;
-
-            // Debugging
-            // Axis ry: control rumble
-            if ((gp->buttons & BUTTON_A) && d->report_parser.play_dual_rumble != NULL) {
-                d->report_parser.play_dual_rumble(d, 0 /* delayed start ms */, 250 /* duration ms */,
-                                                  255 /* weak magnitude */, 0 /* strong magnitude */);
-            }
-            // Buttons: Control LEDs On/Off
-            if ((gp->buttons & BUTTON_B) && d->report_parser.set_player_leds != NULL) {
-                d->report_parser.set_player_leds(d, leds++ & 0x0f);
-            }
-            // Axis: control RGB color
-            if ((gp->buttons & BUTTON_X) && d->report_parser.set_lightbar_color != NULL) {
-                uint8_t r = (gp->axis_x * 256) / 512;
-                uint8_t g = (gp->axis_y * 256) / 512;
-                uint8_t b = (gp->axis_rx * 256) / 512;
-                d->report_parser.set_lightbar_color(d, r, g, b);
-            }
-
-            // Toggle Bluetooth connections
-            if ((gp->buttons & BUTTON_SHOULDER_L) && enabled) {
-                logi("*** Stop scanning\n");
-                uni_bt_stop_scanning_safe();
-                enabled = false;
-            }
-            if ((gp->buttons & BUTTON_SHOULDER_R) && !enabled) {
-                logi("*** Start scanning\n");
-                uni_bt_start_scanning_and_autoconnect_safe();
-                enabled = true;
-            }
-            break;
-        default:
-            break;
+    if (ctl->klass == UNI_CONTROLLER_CLASS_GAMEPAD) {
+        controller_update(&ctl->gamepad);
     }
 }
 
@@ -190,6 +121,7 @@ static my_platform_instance_t* get_my_platform_instance(uni_hid_device_t* d) {
     return (my_platform_instance_t*)&d->platform_data[0];
 }
 
+// Short rumble + light bar color on connect, as a visual "paired OK" cue.
 static void trigger_event_on_gamepad(uni_hid_device_t* d) {
     my_platform_instance_t* ins = get_my_platform_instance(d);
 
