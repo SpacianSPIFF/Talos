@@ -1,3 +1,9 @@
+# Project related
+src/build/
+src/sdkconfig
+src/sdkconfig.old
+src/managed_components/
+
 ### macOS ###
 # General
 .DS_Store

@@ -1,0 +1,5 @@
+{
+    "cmake.sourceDirectory": "/Users/ssd/Documents/College/RMI/Talos/src",
+    "idf.currentSetup": "/Users/ssd/.espressif/v6.1/esp-idf",
+    "idf.port": "/dev/tty.usbserial-110"
+}
